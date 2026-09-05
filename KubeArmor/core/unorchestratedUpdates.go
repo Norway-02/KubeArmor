@@ -76,9 +76,19 @@ func (dm *KubeArmorDaemon) WatchConfigChanges() {
 		// Apply the changes to the daemon
 		dm.UpdateGlobalPosture(globalPosture)
 
-		// Update default posture for endpoints
-		for _, ep := range dm.EndPoints {
-			dm.Logger.Printf("Updating Default Posture for endpoint %s", ep.EndPointName)
+		// Update default posture for endpoints safely under read lock and per-namespace
+		dm.EndPointsLock.RLock()
+		endpoints := make([]tp.EndPoint, len(dm.EndPoints))
+		copy(endpoints, dm.EndPoints)
+		dm.EndPointsLock.RUnlock()
+
+		updatedNS := map[string]struct{}{}
+		for _, ep := range endpoints {
+			if _, exists := updatedNS[ep.NamespaceName]; exists {
+				continue
+			}
+			updatedNS[ep.NamespaceName] = struct{}{}
+			dm.Logger.Printf("Updating Default Posture for namespace %s", ep.NamespaceName)
 			dm.UpdateDefaultPosture("MODIFIED", ep.NamespaceName, globalPosture, false)
 			dm.UpdateVisibility("MODIFIED", ep.NamespaceName, visibility)
 		}

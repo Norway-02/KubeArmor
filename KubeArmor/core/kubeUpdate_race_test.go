@@ -324,3 +324,83 @@ func TestConcurrentEndpointAccess(t *testing.T) {
 	wg.Wait()
 	t.Logf("Concurrent access test completed. Final endpoint count: %d", len(dm.EndPoints))
 }
+
+// TestWatchConfigChangesDeduplication tests that endpoint snapshotting under RLock
+// and per-namespace deduplication functions safely without race conditions
+func TestWatchConfigChangesDeduplication(t *testing.T) {
+	dm := &KubeArmorDaemon{
+		EndPoints:     []tp.EndPoint{},
+		EndPointsLock: &sync.RWMutex{},
+	}
+
+	// Add 50 endpoints across 2 namespaces
+	for i := 0; i < 50; i++ {
+		ns := "ns-1"
+		if i%2 == 0 {
+			ns = "ns-2"
+		}
+		dm.EndPoints = append(dm.EndPoints, tp.EndPoint{
+			NamespaceName: ns,
+			EndPointName:  fmt.Sprintf("ep-%d", i),
+		})
+	}
+
+	var wg sync.WaitGroup
+	stopCh := make(chan struct{})
+
+	// Concurrent reader simulating WatchConfigChanges snapshot & deduplication
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stopCh:
+				return
+			default:
+				dm.EndPointsLock.RLock()
+				endpoints := make([]tp.EndPoint, len(dm.EndPoints))
+				copy(endpoints, dm.EndPoints)
+				dm.EndPointsLock.RUnlock()
+
+				updatedNS := map[string]struct{}{}
+				for _, ep := range endpoints {
+					if _, exists := updatedNS[ep.NamespaceName]; exists {
+						continue
+					}
+					updatedNS[ep.NamespaceName] = struct{}{}
+				}
+				time.Sleep(1 * time.Millisecond)
+			}
+		}
+	}()
+
+	// Concurrent writer modifying endpoints
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		counter := 100
+		for {
+			select {
+			case <-stopCh:
+				return
+			default:
+				dm.EndPointsLock.Lock()
+				if len(dm.EndPoints) > 0 {
+					dm.EndPoints = dm.EndPoints[:len(dm.EndPoints)-1]
+				}
+				dm.EndPoints = append(dm.EndPoints, tp.EndPoint{
+					NamespaceName: fmt.Sprintf("ns-%d", counter%3),
+					EndPointName:  fmt.Sprintf("ep-%d", counter),
+				})
+				counter++
+				dm.EndPointsLock.Unlock()
+				time.Sleep(1 * time.Millisecond)
+			}
+		}
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	close(stopCh)
+	wg.Wait()
+	t.Log("WatchConfigChanges deduplication and race test passed")
+}
